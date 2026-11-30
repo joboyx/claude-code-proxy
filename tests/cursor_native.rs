@@ -1491,6 +1491,63 @@ async fn changed_history_starts_a_new_conversation() {
     clear_mock_env();
 }
 
+/// Claude Code's background-agent progress summary resends the subagent's
+/// transcript with the same model, system prompt and tools. It is answered as
+/// a one-shot run and leaves the subagent's stored conversation alone, so the
+/// subagent's next real turn still continues that conversation.
+#[tokio::test]
+async fn progress_summary_leaves_the_stored_conversation_alone() {
+    let _guard = ENV_LOCK.lock().await;
+    let (addr, records) = spawn_conversation_mock("first answer").await;
+    set_mock_env(addr);
+
+    let provider = claude_code_proxy::providers::cursor::CursorProvider::new();
+    collect_sse(
+        &provider,
+        conversation_request(serde_json::json!([
+            {"role": "user", "content": "first question"}
+        ])),
+        "continue-summary",
+    )
+    .await;
+    let summary = collect_sse(
+        &provider,
+        conversation_request(serde_json::json!([
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools."}
+        ])),
+        "continue-summary",
+    )
+    .await;
+    let second = collect_sse(
+        &provider,
+        conversation_request(serde_json::json!([
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "second question"}
+        ])),
+        "continue-summary",
+    )
+    .await;
+
+    assert!(summary.contains("Reading the parser"), "{summary}");
+    assert!(second.contains("second answer"), "{second}");
+    let records = records.lock().unwrap().clone();
+    assert_eq!(records.len(), 3);
+    assert!(
+        records[1].conversation_state.is_empty(),
+        "the summary runs on its own"
+    );
+    assert_ne!(records[1].conversation_id, records[0].conversation_id);
+    assert!(records[1].prompt.contains("first question"));
+    assert_eq!(records[2].conversation_state, checkpoint_bytes());
+    assert_eq!(records[2].conversation_id, records[0].conversation_id);
+    assert!(records[2].prompt.contains("second question"));
+    assert!(!records[2].prompt.contains("first question"));
+    clear_mock_env();
+}
+
 /// What one mock `Run` received.
 #[derive(Default, Clone, Debug)]
 struct RunRecord {
@@ -1585,7 +1642,14 @@ async fn spawn_conversation_mock(
                                     .unwrap();
                                     records[run].prompt = String::from_utf8(prompt).unwrap();
                                 }
-                                if run == 0 {
+                                let summary = records.lock().unwrap()[run]
+                                    .prompt
+                                    .contains("most recent action in 3-5 words");
+                                if summary {
+                                    let _ = tx.send(Ok(text_frame("Reading the parser")));
+                                    let _ = tx.send(Ok(usage_frame(25, 4)));
+                                    let _ = tx.send(Ok(encode_connect_frame(b"", 2)));
+                                } else if run == 0 {
                                     let _ = tx.send(Ok(kv_frame(
                                         1,
                                         kv_server_message::Message::SetBlobArgs(SetBlobArgs {

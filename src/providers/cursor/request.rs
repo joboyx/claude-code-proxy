@@ -91,6 +91,46 @@ pub fn cursor_selected_images(req: &MessagesRequest) -> Vec<CursorSelectedImage>
     images
 }
 
+/// The openings of Claude Code's background-agent progress summary prompt
+/// (`querySource: "agent_summary"`, sent about every 38 s per background
+/// subagent): "Describe your most recent action in 3-5 words using present
+/// tense (-ing). ..." when it forks the subagent's transcript, and "Describe
+/// the agent's most recent action in 3-5 words ..." in its other mode.
+///
+/// The proxy matches on this text because the request carries no other signal:
+/// it resends the subagent's messages with the same model, system prompt and
+/// tools as the subagent's own requests.
+pub const PROGRESS_SUMMARY_PROMPTS: [&str; 2] = [
+    "Describe your most recent action in 3-5 words",
+    "Describe the agent's most recent action in 3-5 words",
+];
+
+/// Whether the request is Claude Code's background-agent progress summary: the
+/// last block of its last message is a user text that opens with one of
+/// [`PROGRESS_SUMMARY_PROMPTS`].
+///
+/// Such a request is a side question about another stream's transcript, so it
+/// must not touch that stream's parked run or stored conversation. The match is
+/// anchored to the final block so that a normal turn which only quotes the
+/// prompt (a reminder, a file snippet) keeps its live run.
+pub fn is_progress_summary(req: &MessagesRequest) -> bool {
+    let Some(message) = req.messages.last().filter(|m| m.role == "user") else {
+        return false;
+    };
+    message_blocks(message).last().is_some_and(|block| {
+        block.get("type").and_then(|t| t.as_str()) == Some("text")
+            && block
+                .get("text")
+                .and_then(|t| t.as_str())
+                .is_some_and(|text| {
+                    let text = text.trim_start();
+                    PROGRESS_SUMMARY_PROMPTS
+                        .iter()
+                        .any(|prompt| text.starts_with(prompt))
+                })
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -346,6 +386,63 @@ fn image_extension(media_type: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_messages(messages: serde_json::Value) -> MessagesRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "cursor:gpt-5.5",
+            "messages": messages
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn detects_both_progress_summary_prompts() {
+        let fork_mode = with_messages(serde_json::json!([
+            {"role": "user", "content": "fix the parser"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "fn parse() {}"},
+                {"type": "text", "text": "Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools."}
+            ]}
+        ]));
+        let other_mode = with_messages(serde_json::json!([
+            {"role": "user", "content": "Describe the agent's most recent action in 3-5 words using present tense (-ing)."}
+        ]));
+        assert!(is_progress_summary(&fork_mode));
+        assert!(is_progress_summary(&other_mode));
+    }
+
+    #[test]
+    fn an_ordinary_user_message_is_not_a_progress_summary() {
+        assert!(!is_progress_summary(&with_messages(serde_json::json!([
+            {"role": "user", "content": "Describe the parser in a few words"}
+        ]))));
+        // The prompt counts only in the last user message.
+        assert!(!is_progress_summary(&with_messages(serde_json::json!([
+            {"role": "user", "content": "Describe your most recent action in 3-5 words"},
+            {"role": "assistant", "content": "Reading the parser"},
+            {"role": "user", "content": "now fix it"}
+        ]))));
+        // A normal turn that only quotes the prompt, next to its tool result.
+        assert!(!is_progress_summary(&with_messages(serde_json::json!([
+            {"role": "user", "content": "fix the parser"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
+                {"type": "text", "text": "<system-reminder>The proxy matches \"Describe your most recent action in 3-5 words\".</system-reminder>"}
+            ]}
+        ]))));
+        assert!(!is_progress_summary(&with_messages(serde_json::json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "Describe your most recent action in 3-5 words"},
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}
+            ]}
+        ]))));
+    }
 
     #[test]
     fn renders_system_message() {

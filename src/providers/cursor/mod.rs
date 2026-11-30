@@ -37,7 +37,7 @@ use crate::providers::cursor::request::render_cursor_prompt;
 use crate::providers::cursor::response::{CursorDecodeError, decode_cursor_upstream};
 use crate::providers::cursor::tool_bridge::{
     BridgeRegistry, LiveBridge, PumpOutcome, advertised_tool_names, can_bridge_cursor_native_tools,
-    drain_to_turn_end, exec_result_messages, find_tool_result, pump_live_bridge,
+    drain_to_turn_end, pump_live_bridge,
 };
 
 /// How long a run stopped on a text-channel tool call may take to finish its
@@ -92,26 +92,16 @@ impl Provider for CursorProvider {
 
         BridgeRegistry::sweep_abandoned();
 
-        // A live run for this session is waiting on a tool result. Answer it on
-        // the open stream and keep pumping the same run: a new run here would
-        // make the agent re-plan and re-issue the call it already made.
-        if want_stream
-            && let Some(session_id) = live_session_id(&ctx)
-            && let Some(bridge) = BridgeRegistry::take(&session_id)
-        {
-            match resume_payload(&bridge, &body) {
-                Some(preamble) => {
-                    let mut bridge = bridge;
-                    bridge.input_floor = response::estimate_request_input_tokens(&body);
-                    if bridge.segment.is_some() {
-                        bridge.segment = Some(Segment::for_request(&session_id, &body));
-                    }
-                    return live_sse_response(bridge, preamble, &message_id, model, &ctx);
-                }
-                // No result for the pending exec: the caller moved on. The
-                // entry is already gone; this request starts its own run.
-                None => drop(bridge),
+        // A live run of this stream is waiting on this request's tool result.
+        // Answer it on the open stream and keep pumping the same run: a new
+        // run here would make the agent re-plan and re-issue the call it
+        // already made.
+        if want_stream && let Some((mut bridge, preamble)) = claim_parked_run(&ctx, &body) {
+            bridge.input_floor = response::estimate_request_input_tokens(&body);
+            if bridge.segment.is_some() {
+                bridge.segment = Some(Segment::for_request(&bridge.session_id, &body));
             }
+            return live_sse_response(bridge, preamble, &message_id, model, &ctx);
         }
 
         let auth = match load_cursor_auth() {
@@ -152,10 +142,7 @@ impl Provider for CursorProvider {
 
         // With tools in play the run has to stay open across requests, so it is
         // opened as a live stream instead of being collected into a body.
-        if want_stream
-            && let Some(session_id) = live_session_id(&ctx)
-            && can_bridge_cursor_native_tools(&body, Some(&session_id))
-        {
+        if want_stream && let Some(session_id) = live_run_session_id(&ctx, &body) {
             let allowed = advertised_tool_names(&body);
             let keep = crate::config::cursor_continuation();
             let segment = keep.then(|| Segment::for_request(&session_id, &body));
@@ -264,21 +251,16 @@ impl Provider for CursorProvider {
         }
         let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
 
-        // This surface answers one request at a time, so a parked run is either
-        // resumed here or dropped; the bytes are collected instead of streamed.
-        if let Some(session_id) = live_session_id(&ctx)
-            && let Some(mut bridge) = BridgeRegistry::take(&session_id)
-        {
-            if let Some(preamble) = resume_payload(&bridge, &body) {
-                let (bytes, outcome) =
-                    pump_buffered(&mut bridge, preamble, &message_id, &requested).await;
-                settle_run(bridge, outcome);
-                return Ok(Generation {
-                    body: GenerationBody::BufferedSse(bytes.into()),
-                    resolved_model: resolved.model_id,
-                });
-            }
-            drop(bridge);
+        // A parked run this request answers is resumed here; the bytes are
+        // collected instead of streamed.
+        if let Some((mut bridge, preamble)) = claim_parked_run(&ctx, &body) {
+            let (bytes, outcome) =
+                pump_buffered(&mut bridge, preamble, &message_id, &requested).await;
+            settle_run(bridge, outcome);
+            return Ok(Generation {
+                body: GenerationBody::BufferedSse(bytes.into()),
+                resolved_model: resolved.model_id,
+            });
         }
 
         let auth = load_cursor_auth()
@@ -322,9 +304,7 @@ impl Provider for CursorProvider {
 
         // Tools in play: the run has to stay open across requests, so it is
         // pumped as a live stream and its bytes are collected here.
-        if let Some(session_id) = live_session_id(&ctx)
-            && can_bridge_cursor_native_tools(&body, Some(&session_id))
-        {
+        if let Some(session_id) = live_run_session_id(&ctx, &body) {
             let allowed = advertised_tool_names(&body);
             let run = client
                 .start_run(
@@ -395,15 +375,30 @@ fn live_session_id(ctx: &RequestContext) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The messages that resume a parked run, when this request carries the
-/// `tool_result` for the exec it was waiting on.
-fn resume_payload(
-    bridge: &LiveBridge,
+/// The parked run this request answers, with the messages that resume it.
+///
+/// A progress summary request never claims a run: it resends a subagent's
+/// transcript, so it would take (or drop) the run that subagent is waiting in.
+fn claim_parked_run(
+    ctx: &RequestContext,
     body: &MessagesRequest,
-) -> Option<Vec<proto::AgentClientMessage>> {
-    let pending = bridge.pending.as_ref()?;
-    let result = find_tool_result(body, &pending.tool_use_id)?;
-    Some(exec_result_messages(pending, result))
+) -> Option<(LiveBridge, Vec<proto::AgentClientMessage>)> {
+    if request::is_progress_summary(body) {
+        return None;
+    }
+    BridgeRegistry::claim(&live_session_id(ctx)?, body)
+}
+
+/// The session id a new live run for this request is parked under, when the
+/// request can use the tool bridge.
+///
+/// A progress summary request gets none: it is answered as a one-shot run, so
+/// it neither continues nor replaces the subagent's stored conversation and
+/// never parks a run.
+fn live_run_session_id(ctx: &RequestContext, body: &MessagesRequest) -> Option<String> {
+    let session_id = live_session_id(ctx)?;
+    (!request::is_progress_summary(body) && can_bridge_cursor_native_tools(body, Some(&session_id)))
+        .then_some(session_id)
 }
 
 /// Stream the run's SSE to the client as it is produced.
@@ -668,5 +663,59 @@ mod tests {
         assert!(models.contains(&"cursor-agent".to_string()));
         assert!(models.contains(&"cursor-plan".to_string()));
         assert!(models.contains(&"cursor-ask".to_string()));
+    }
+
+    /// The progress summary resends the subagent's transcript, tool call
+    /// included, while the subagent's run waits for that call's result. The
+    /// summary must leave the run parked and start no live run of its own, so
+    /// the subagent's next real request still resumes it.
+    #[tokio::test]
+    async fn a_progress_summary_leaves_the_parked_run_for_its_stream() {
+        use crate::providers::cursor::tool_bridge::{TEST_REGISTRY_LOCK, park_test_run};
+
+        let _lock = TEST_REGISTRY_LOCK.lock().unwrap();
+        BridgeRegistry::clear();
+        park_test_run("session-summary", Some("toolu_a"));
+        let ctx = RequestContext {
+            req_id: "req-1".to_string(),
+            session_id: Some("session-summary".to_string()),
+            session_seq: None,
+            provider: "cursor".to_string(),
+            traffic: None,
+            monitor: None,
+        };
+        let request = |last_user: serde_json::Value| -> MessagesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "cursor:gpt-5.5",
+                "stream": true,
+                "tools": [{"name": "Read", "description": "read", "input_schema": {}}],
+                "messages": [
+                    {"role": "user", "content": "read a"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_a", "name": "Read", "input": {}}
+                    ]},
+                    {"role": "user", "content": last_user}
+                ]
+            }))
+            .unwrap()
+        };
+
+        let summary = request(serde_json::json!(
+            "Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools."
+        ));
+        assert!(claim_parked_run(&ctx, &summary).is_none());
+        assert!(
+            live_run_session_id(&ctx, &summary).is_none(),
+            "the summary is answered by a one-shot run"
+        );
+        assert_eq!(BridgeRegistry::active_count(), 1, "the run stays parked");
+
+        let next = request(serde_json::json!([
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": "text"}
+        ]));
+        let (bridge, _) = claim_parked_run(&ctx, &next).expect("the stream resumes its run");
+        assert_eq!(bridge.pending.unwrap().tool_use_id, "toolu_a");
+
+        BridgeRegistry::clear();
     }
 }

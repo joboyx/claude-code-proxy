@@ -11,6 +11,7 @@ pub mod sse;
 pub(crate) mod test_frames;
 pub mod tool_bridge;
 pub mod tool_use_xml;
+pub mod wire;
 
 use async_trait::async_trait;
 use axum::Json;

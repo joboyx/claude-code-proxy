@@ -306,6 +306,21 @@ pub struct ExecServerMessage {
     pub shell_stream_args: Option<ShellArgs>,
     #[prost(string, optional, tag = "15")]
     pub exec_id: Option<String>,
+    /// Cursor's own subagent tool. Measured live 03/12/2026: the agent sends
+    /// it when it picks its native subagent tool over the `<tool_use>` form.
+    #[prost(message, optional, tag = "28")]
+    pub subagent_args: Option<SubagentArgs>,
+}
+
+/// Fields from the descriptor `agent.v1.SubagentArgs`; only the ones the
+/// bridge reads.
+#[derive(Clone, PartialEq, Message)]
+pub struct SubagentArgs {
+    /// Cursor's type name, for example `generalPurpose`.
+    #[prost(string, tag = "2")]
+    pub subagent_type: String,
+    #[prost(string, tag = "4")]
+    pub prompt: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -405,7 +420,7 @@ pub struct ExecClientMessage {
     pub exec_id: String,
     #[prost(
         oneof = "exec_client_message::Message",
-        tags = "2, 3, 4, 5, 7, 8, 10, 14"
+        tags = "2, 3, 4, 5, 7, 8, 10, 14, 28"
     )]
     pub message: Option<exec_client_message::Message>,
 }
@@ -429,7 +444,43 @@ pub mod exec_client_message {
         RequestContextResult(super::RequestContextResult),
         #[prost(message, tag = "14")]
         ShellStream(super::ShellStream),
+        #[prost(message, tag = "28")]
+        SubagentResult(super::SubagentResult),
     }
+}
+
+/// The answer to `subagent_args`, from the descriptor `agent.v1.SubagentResult`.
+#[derive(Clone, PartialEq, Message)]
+pub struct SubagentResult {
+    #[prost(oneof = "subagent_result::Result", tags = "1, 2")]
+    pub result: Option<subagent_result::Result>,
+}
+
+pub mod subagent_result {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Success(super::SubagentSuccess),
+        #[prost(message, tag = "2")]
+        Error(super::SubagentError),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SubagentSuccess {
+    #[prost(string, tag = "1")]
+    pub agent_id: String,
+    /// What the subagent answered: the text the parent model reads.
+    #[prost(string, optional, tag = "2")]
+    pub final_message: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SubagentError {
+    #[prost(string, optional, tag = "1")]
+    pub agent_id: Option<String>,
+    #[prost(string, tag = "2")]
+    pub error: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

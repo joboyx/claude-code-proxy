@@ -10,14 +10,14 @@ fn varint(mut value: u64) -> Vec<u8> {
     out
 }
 
-fn bytes_field(field: u64, value: &[u8]) -> Vec<u8> {
+pub(crate) fn bytes_field(field: u64, value: &[u8]) -> Vec<u8> {
     let mut out = varint((field << 3) | 2);
     out.extend(varint(value.len() as u64));
     out.extend(value);
     out
 }
 
-fn varint_field(field: u64, value: u64) -> Vec<u8> {
+pub(crate) fn varint_field(field: u64, value: u64) -> Vec<u8> {
     let mut out = varint(field << 3);
     out.extend(varint(value));
     out
@@ -75,6 +75,25 @@ pub(crate) fn native_grep_exec_frame(pattern: &str, path: &str, id: u64, exec_id
     let mut exec = varint_field(1, id);
     exec.extend(bytes_field(5, &grep_args));
     exec.extend(bytes_field(15, exec_id.as_bytes()));
+    encode_connect_frame(bytes_field(2, &exec), 0).to_vec()
+}
+
+/// A Cursor subagent call in the shape measured live 03/12/2026: exec id 1, no
+/// exec_id, span_context (tag 19), subagent_args (tag 28) -> tool_call_id
+/// (tag 1), subagent_type (tag 2), model_id (tag 3), prompt (tag 4),
+/// parent_conversation_id (tag 9), and accept_hook_additional_contexts
+/// (tag 55). Field numbers from agent/v1 `SubagentArgs` in the Cursor Agent
+/// descriptors.
+pub(crate) fn native_subagent_exec_frame(subagent_type: &str, prompt: &str) -> Vec<u8> {
+    let mut subagent = bytes_field(1, b"toolu_0196xG2gK62oeYHUBiDwsRRg");
+    subagent.extend(bytes_field(2, subagent_type.as_bytes()));
+    subagent.extend(bytes_field(3, b"claude-sonnet-5-5-medium"));
+    subagent.extend(bytes_field(4, prompt.as_bytes()));
+    subagent.extend(bytes_field(9, b"b5d7b64d-e237-4af2-99ee-9c46c94bb121"));
+    let mut exec = varint_field(1, 1);
+    exec.extend(bytes_field(19, &bytes_field(1, b"82550298cecd17c8")));
+    exec.extend(bytes_field(28, &subagent));
+    exec.extend(varint_field(55, 1));
     encode_connect_frame(bytes_field(2, &exec), 0).to_vec()
 }
 

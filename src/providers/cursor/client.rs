@@ -13,6 +13,7 @@ use crate::providers::cursor::continuation::{RunState, SharedRunState};
 use crate::providers::cursor::model::CursorModelResolution;
 use crate::providers::cursor::proto;
 use crate::providers::cursor::request::CursorSelectedImage;
+use crate::providers::cursor::wire::length_delimited_field;
 
 /// Upstream response from the Cursor API.
 ///
@@ -38,7 +39,13 @@ const RUN_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300
 
 /// One event from a live run.
 pub enum LiveEvent {
-    Message(Box<proto::AgentServerMessage>),
+    Message {
+        message: Box<proto::AgentServerMessage>,
+        /// The raw `exec_server_message` (tag 2), when the frame has one:
+        /// prost drops the exec types this build does not model, and the
+        /// bridge logs those by field number.
+        exec_raw: Option<Vec<u8>>,
+    },
     End,
     Error(String),
 }
@@ -270,8 +277,17 @@ impl CursorHttpClient {
                                 }
                                 continue;
                             }
+                            let exec_raw = message
+                                .exec_server_message
+                                .is_some()
+                                .then(|| length_delimited_field(&payload, 2))
+                                .flatten()
+                                .map(<[u8]>::to_vec);
                             if event_tx
-                                .send(LiveEvent::Message(Box::new(message)))
+                                .send(LiveEvent::Message {
+                                    message: Box::new(message),
+                                    exec_raw,
+                                })
                                 .await
                                 .is_err()
                             {
@@ -739,45 +755,6 @@ fn decode_frame_with_payload(
     let message = proto::AgentServerMessage::decode(&payload[..])
         .map_err(|e| CursorError::internal(format!("prost decode: {e}")))?;
     Ok((message, payload))
-}
-
-/// The raw bytes of the last top-level length-delimited field `tag`.
-fn length_delimited_field(buf: &[u8], tag: u64) -> Option<&[u8]> {
-    fn varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-        let mut value = 0u64;
-        for shift in (0..64).step_by(7) {
-            let byte = *buf.get(*pos)?;
-            *pos += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
-    }
-
-    let mut pos = 0;
-    let mut found = None;
-    while pos < buf.len() {
-        let key = varint(buf, &mut pos)?;
-        match key & 7 {
-            0 => {
-                varint(buf, &mut pos)?;
-            }
-            1 => pos += 8,
-            2 => {
-                let len = usize::try_from(varint(buf, &mut pos)?).ok()?;
-                let end = pos.checked_add(len).filter(|end| *end <= buf.len())?;
-                if key >> 3 == tag {
-                    found = Some(&buf[pos..end]);
-                }
-                pos = end;
-            }
-            5 => pos += 4,
-            _ => return None,
-        }
-    }
-    (pos == buf.len()).then_some(found).flatten()
 }
 
 // ---------------------------------------------------------------------------

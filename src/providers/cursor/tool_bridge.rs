@@ -21,6 +21,7 @@ use crate::providers::cursor::continuation::Segment;
 use crate::providers::cursor::proto;
 use crate::providers::cursor::sse::{CursorSseFramer, format_sse_error};
 use crate::providers::cursor::tool_use_xml::{CursorToolUseXmlParser, RecoveredCursorEvent};
+use crate::providers::cursor::wire;
 
 /// A run untouched for this long was abandoned (the user aborted, the client
 /// died) and is dropped, closing its HTTP/2 stream.
@@ -50,6 +51,8 @@ pub enum PendingExecKind {
         /// answered with a single result.
         stream: bool,
     },
+    /// Cursor's subagent tool, run as Claude Code's Agent.
+    Subagent,
 }
 
 /// A Cursor exec handed to Claude Code, awaiting its `tool_result`.
@@ -347,7 +350,7 @@ pub async fn pump_live_bridge(
         bridge.touch();
 
         match event {
-            LiveEvent::Message(message) => {
+            LiveEvent::Message { message, exec_raw } => {
                 if let Some(exec) = message.exec_server_message.as_ref() {
                     match exec_action(exec, bridge.allowed.as_ref()) {
                         ExecAction::Call { name, input, kind } => {
@@ -366,7 +369,7 @@ pub async fn pump_live_bridge(
                         ExecAction::Answer(reply) => {
                             // Never leave the request half-answered: the agent
                             // keeps its plan as long as every exec gets a reply.
-                            if !answer(exec, reply, &bridge.run).await {
+                            if !answer(exec, exec_raw.as_deref(), reply, &bridge.run).await {
                                 framer.finalize();
                                 sink(&framer.take_output());
                                 return PumpOutcome::Ended;
@@ -434,7 +437,7 @@ pub async fn drain_to_turn_end(bridge: &mut LiveBridge, limit: Duration) -> bool
     let drain = async {
         while let Some(event) = bridge.run.events.recv().await {
             match event {
-                LiveEvent::Message(message) => {
+                LiveEvent::Message { message, exec_raw } => {
                     if let Some(usage) = message
                         .interaction_update
                         .as_ref()
@@ -448,7 +451,7 @@ pub async fn drain_to_turn_end(bridge: &mut LiveBridge, limit: Duration) -> bool
                     match exec_action(exec, bridge.allowed.as_ref()) {
                         ExecAction::Call { .. } => return false,
                         ExecAction::Answer(reply) => {
-                            if !answer(exec, reply, &bridge.run).await {
+                            if !answer(exec, exec_raw.as_deref(), reply, &bridge.run).await {
                                 return false;
                             }
                         }
@@ -703,7 +706,59 @@ fn exec_action(exec: &proto::ExecServerMessage, allowed: Option<&BTreeSet<String
         ));
     }
 
+    if let Some(subagent) = exec.subagent_args.as_ref() {
+        if !allows("Agent") {
+            return ExecAction::Answer(ExecAnswer::Result(
+                proto::exec_client_message::Message::SubagentResult(proto::SubagentResult {
+                    result: Some(proto::subagent_result::Result::Error(
+                        proto::SubagentError {
+                            agent_id: None,
+                            error: "Agent is not available to this client".to_string(),
+                        },
+                    )),
+                }),
+            ));
+        }
+        return ExecAction::Call {
+            name: "Agent",
+            input: subagent_input(subagent),
+            kind: PendingExecKind::Subagent,
+        };
+    }
+
     ExecAction::Answer(ExecAnswer::Unsupported)
+}
+
+/// Claude Code's Agent input for a Cursor subagent call.
+fn subagent_input(subagent: &proto::SubagentArgs) -> serde_json::Value {
+    // Cursor sends no description, and Claude Code's Agent requires a short
+    // one: the opening words of the task.
+    let description = subagent
+        .prompt
+        .split_whitespace()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ");
+    serde_json::json!({
+        "description": description,
+        "prompt": subagent.prompt,
+        "subagent_type": claude_subagent_type(&subagent.subagent_type),
+        // Claude Code runs an agent in the background by default and answers
+        // with a launch notice; Cursor waits for the subagent's answer.
+        "run_in_background": false,
+    })
+}
+
+/// Claude Code's name for a Cursor subagent type.
+///
+/// Cursor names its general agent `generalPurpose` (measured live 03/12/2026).
+/// Any other name passes through: Claude Code answers a type it does not have
+/// with its list of agent types, which reaches the model as the subagent error.
+fn claude_subagent_type(cursor_type: &str) -> &str {
+    match cursor_type {
+        "generalPurpose" => "general-purpose",
+        other => other,
+    }
 }
 
 /// The text a `WriteArgs` carries.
@@ -772,9 +827,18 @@ fn rejected_shell_result(shell: &proto::ShellArgs, reason: &str) -> proto::Shell
 /// Send one exec answer, then close the exec stream.
 ///
 /// Returns `false` when the run is gone; the pump stops rather than pretend the
-/// answer landed.
-async fn answer(exec: &proto::ExecServerMessage, message: ExecAnswer, run: &LiveRun) -> bool {
+/// answer landed. `exec_raw` is the exec as it came off the wire: an exec this
+/// build cannot name is logged from it.
+async fn answer(
+    exec: &proto::ExecServerMessage,
+    exec_raw: Option<&[u8]>,
+    message: ExecAnswer,
+    run: &LiveRun,
+) -> bool {
     let id = exec.id.unwrap_or(0);
+    if matches!(message, ExecAnswer::Unsupported) {
+        log_unsupported_exec(exec, exec_raw);
+    }
     let messages = match message {
         ExecAnswer::Result(result) => vec![
             proto::AgentClientMessage {
@@ -809,6 +873,57 @@ async fn answer(exec: &proto::ExecServerMessage, message: ExecAnswer, run: &Live
         }
     }
     true
+}
+
+/// The longest string field [`unsupported_exec_fields`] reports as a label: a
+/// tool name or a type, never a prompt.
+const MAX_LABEL_LEN: usize = 64;
+
+/// One line per exec the bridge throws on: the field numbers name the exec
+/// type in Cursor's `agent.v1.ExecServerMessage`, so the next unknown type is
+/// visible in the proxy log instead of only as the model's error text.
+fn log_unsupported_exec(exec: &proto::ExecServerMessage, exec_raw: Option<&[u8]>) {
+    let mut fields = exec_raw.map(unsupported_exec_fields).unwrap_or_default();
+    fields.insert("id".into(), exec.id.unwrap_or(0).into());
+    fields.insert(
+        "execId".into(),
+        exec.exec_id.clone().unwrap_or_default().into(),
+    );
+    crate::logging::create_logger("cursor").warn("cursor_exec_unsupported", Some(fields));
+}
+
+/// What identifies an exec type: the field numbers of the exec (without the
+/// `id` and `exec_id` every exec carries) and the short strings directly
+/// inside them, which hold the tool name or subagent type.
+fn unsupported_exec_fields(exec_raw: &[u8]) -> serde_json::Map<String, serde_json::Value> {
+    let variants: Vec<_> = wire::top_level_fields(exec_raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|field| field.number != 1 && field.number != 15)
+        .collect();
+    let labels: Vec<String> = variants
+        .iter()
+        .filter_map(|field| field.bytes)
+        .filter_map(wire::top_level_fields)
+        .flatten()
+        .filter_map(|field| field.bytes)
+        .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_LABEL_LEN)
+        .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|text| text.chars().all(|c| c.is_ascii_graphic()))
+        .map(str::to_string)
+        .collect();
+
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "fields".into(),
+        variants
+            .iter()
+            .map(|field| field.number)
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    fields.insert("labels".into(), labels.into());
+    fields
 }
 
 /// Claude Code's Read answers in `cat -n` form (`     1\talpha`), and may add
@@ -908,6 +1023,21 @@ pub fn exec_result_messages(
                 code as i32,
                 is_error,
             ))
+        }
+        PendingExecKind::Subagent => {
+            proto::exec_client_message::Message::SubagentResult(proto::SubagentResult {
+                result: Some(if is_error {
+                    proto::subagent_result::Result::Error(proto::SubagentError {
+                        agent_id: Some(pending.tool_use_id.clone()),
+                        error: content,
+                    })
+                } else {
+                    proto::subagent_result::Result::Success(proto::SubagentSuccess {
+                        agent_id: pending.tool_use_id.clone(),
+                        final_message: Some(content),
+                    })
+                }),
+            })
         }
     };
 
@@ -1370,6 +1500,164 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // Subagent: Cursor's own subagent tool runs as Claude Code's Agent
+    // -----------------------------------------------------------------------
+
+    fn decode_exec(frame: &[u8]) -> proto::ExecServerMessage {
+        let mut decoder = crate::providers::cursor::connect::ConnectFrameDecoder::new();
+        let frames = decoder.push(frame).unwrap();
+        let message = crate::providers::cursor::client::decode_frame_payload(&frames[0]).unwrap();
+        message.exec_server_message.expect("exec frame")
+    }
+
+    fn tool_names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_cursor_subagent_call_runs_as_claude_codes_agent() {
+        let prompt = "Use the Read tool to read hop1.txt in the current folder.";
+        let exec = decode_exec(&test_frames::native_subagent_exec_frame(
+            "generalPurpose",
+            prompt,
+        ));
+
+        match exec_action(&exec, Some(&tool_names(&["Read", "Agent"]))) {
+            ExecAction::Call { name, input, kind } => {
+                assert_eq!(name, "Agent");
+                assert_eq!(
+                    input,
+                    serde_json::json!({
+                        "description": "Use the Read tool to",
+                        "prompt": prompt,
+                        "subagent_type": "general-purpose",
+                        "run_in_background": false,
+                    })
+                );
+                assert_eq!(kind, PendingExecKind::Subagent);
+            }
+            ExecAction::Answer(_) => panic!("expected an Agent call"),
+        }
+    }
+
+    #[test]
+    fn a_subagent_type_without_a_claude_code_name_passes_through() {
+        let exec = decode_exec(&test_frames::native_subagent_exec_frame(
+            "explore", "Find x",
+        ));
+
+        match exec_action(&exec, None) {
+            ExecAction::Call { input, .. } => assert_eq!(input["subagent_type"], "explore"),
+            ExecAction::Answer(_) => panic!("expected an Agent call"),
+        }
+    }
+
+    #[test]
+    fn a_subagent_call_without_the_agent_tool_is_rejected_in_band() {
+        let exec = decode_exec(&test_frames::native_subagent_exec_frame(
+            "generalPurpose",
+            "Find x",
+        ));
+
+        match result_of(exec_action(&exec, Some(&tool_names(&["Read"])))) {
+            proto::exec_client_message::Message::SubagentResult(proto::SubagentResult {
+                result: Some(proto::subagent_result::Result::Error(error)),
+            }) => assert_eq!(error.error, "Agent is not available to this client"),
+            other => panic!("expected a subagent error, got {other:?}"),
+        }
+    }
+
+    /// Hand-written bytes for the Agent answer: ExecClientMessage >
+    ///   id tag 1 = 1, exec_id empty (the subagent exec carries none),
+    ///   subagent_result tag 28 len 23 > success tag 1 len 21 >
+    ///     agent_id tag 1 = "toolu_s", final_message tag 2 = "DELTA-3150".
+    #[test]
+    fn agent_result_frame_matches_hand_written_bytes() {
+        let pending = PendingExec {
+            tool_use_id: "toolu_s".to_string(),
+            id: 1,
+            exec_id: String::new(),
+            kind: PendingExecKind::Subagent,
+        };
+        let result = serde_json::json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_s",
+            "content": [{"type": "text", "text": "DELTA-3150"}]
+        });
+
+        let messages = exec_result_messages(&pending, &result);
+        assert_eq!(
+            hex::encode(
+                messages[0]
+                    .exec_client_message
+                    .as_ref()
+                    .expect("subagent result")
+                    .encode_to_vec()
+            ),
+            concat!(
+                "0801",                     // id = 1
+                "e20117",                   // subagent_result (tag 28), 23 bytes
+                "0a15",                     // success, 21 bytes
+                "0a07746f6f6c755f73",       // agent_id = "toolu_s"
+                "120a44454c54412d33313530", // final_message = "DELTA-3150"
+            )
+        );
+        assert!(
+            messages[1].exec_client_control_message.is_some(),
+            "the answer closes the exec stream"
+        );
+    }
+
+    #[test]
+    fn a_failed_agent_becomes_a_typed_subagent_error() {
+        let pending = PendingExec {
+            tool_use_id: "toolu_s".to_string(),
+            id: 1,
+            exec_id: String::new(),
+            kind: PendingExecKind::Subagent,
+        };
+        let result = serde_json::json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_s",
+            "content": "Agent type 'explore' not found",
+            "is_error": true
+        });
+
+        match exec_result_messages(&pending, &result)[0]
+            .exec_client_message
+            .as_ref()
+            .and_then(|message| message.message.as_ref())
+        {
+            Some(proto::exec_client_message::Message::SubagentResult(proto::SubagentResult {
+                result: Some(proto::subagent_result::Result::Error(error)),
+            })) => {
+                assert_eq!(error.agent_id.as_deref(), Some("toolu_s"));
+                assert_eq!(error.error, "Agent type 'explore' not found");
+            }
+            other => panic!("expected a subagent error, got {other:?}"),
+        }
+    }
+
+    /// The throw is logged with what names the exec type: its field numbers
+    /// and the short strings inside it, never a long text such as a prompt.
+    #[test]
+    fn an_unknown_exec_is_described_by_field_number_and_labels() {
+        let mut fetch = test_frames::bytes_field(1, b"https://example.com/a");
+        fetch.extend(test_frames::bytes_field(2, b"a long prompt with spaces"));
+        let mut exec = test_frames::varint_field(1, 3);
+        exec.extend(test_frames::bytes_field(20, &fetch));
+        exec.extend(test_frames::bytes_field(15, b"exec-fetch"));
+
+        assert_eq!(
+            serde_json::Value::Object(unsupported_exec_fields(&exec)),
+            serde_json::json!({
+                "fields": [20],
+                "labels": ["https://example.com/a"],
+            })
+        );
+    }
+
     /// An exec the bridge cannot serve still has to be answered, and the answer
     /// never carries an empty oneof: the server reads that as "ran and produced
     /// nothing" and waits for a reply that will not come.
@@ -1454,6 +1742,7 @@ mod tests {
 
         let sent = answer(
             &exec,
+            None,
             ExecAnswer::Result(proto::exec_client_message::Message::GrepResult(
                 proto::GrepResult {
                     result: Some(proto::grep_result::Result::Error(proto::GrepError {
